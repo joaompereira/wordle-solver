@@ -3,7 +3,7 @@ NUMBA_COMPILER = True
 try:
     if not NUMBA_COMPILER:
         raise ModuleNotFoundError
-    from numba import njit, prange, generated_jit
+    from numba import njit, prange
 
     compiler_decorator = njit
 
@@ -19,3 +19,5 @@ except ModuleNotFoundError:
     prange = range
 
     NUMBA_COMPILER = False
+    
+generated_jit = compiler_decorator

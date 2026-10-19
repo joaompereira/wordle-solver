@@ -12,7 +12,6 @@ ginga
 pinta
 poder
 útero
-pilha
 sarar
 fruta
 piano
