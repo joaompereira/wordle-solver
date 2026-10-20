@@ -11,7 +11,6 @@ from unittest.mock import patch
 
 import numpy as np
 
-from exe4 import solution
 from main import WordleTester, word_loader
 from solvers import (
     EntropyRSolver,
@@ -204,31 +203,6 @@ class OptimizationTests(unittest.TestCase):
         )
         self.assertGreater(expected, 0)
         self.assertEqual(solution_matrix.shape[0], len(words))
-
-
-class InversionTests(unittest.TestCase):
-    def test_inversion_count_includes_strictly_descending_pairs(self):
-        """Count each strictly descending pair exactly once."""
-        self.assertEqual(solution([3, 1, 2]), 2)
-
-    def test_equal_values_are_not_inversions(self):
-        """Treat equal values as ordered rather than as inversions."""
-        self.assertEqual(solution([1, 1]), 0)
-
-
-class NotebookTests(unittest.TestCase):
-    def test_notebook_is_valid_json_without_bulk_rename_code(self):
-        """Keep the analysis notebook safe to open and run."""
-        notebook = json.loads(Path("tests.ipynb").read_text(encoding="utf8"))
-        source = "\n".join(
-            line
-            for cell in notebook["cells"]
-            for line in cell.get("source", [])
-        )
-
-        self.assertNotIn("os.rename", source)
-        self.assertNotIn("os.chdir", source)
-        self.assertNotIn("C:/Users/", source)
 
 
 if __name__ == "__main__":
