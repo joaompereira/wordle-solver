@@ -1,23 +1,30 @@
-NUMBA_COMPILER = True
-# import NUMBA
+"""Optional Numba acceleration with pure-Python fallbacks."""
+
 try:
-    if not NUMBA_COMPILER:
-        raise ModuleNotFoundError
-    from numba import njit, prange
+    from numba import njit as compiler_decorator, prange
+except ModuleNotFoundError as error:
+    if error.name != "numba":
+        raise
 
-    compiler_decorator = njit
+    def compiler_decorator(*decorator_args, **decorator_kwargs):
+        """Return an identity decorator when Numba is not installed."""
+        if (
+            len(decorator_args) == 1
+            and callable(decorator_args[0])
+            and not decorator_kwargs
+        ):
+            return decorator_args[0]
 
-except ModuleNotFoundError:
-    def compiler_decorator(*args, **kwargs):
-        def compiler_decorator_inner(fun):
-            return fun
+        def decorate(function):
+            """Leave the decorated function unchanged."""
+            return function
 
-        return compiler_decorator_inner
-
-    generated_jit = compiler_decorator
+        return decorate
 
     prange = range
-
     NUMBA_COMPILER = False
-    
+else:
+    NUMBA_COMPILER = True
+
+
 generated_jit = compiler_decorator

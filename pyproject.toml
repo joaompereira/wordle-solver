@@ -1,18 +1,19 @@
-[tool.poetry]
+[project]
 name = "wordle-solver"
 version = "0.1.0"
-description = ""
-authors = ["joaompereira <joaompereira@users.noreply.github.com>"]
+description = "A Wordle and Termo.oo solver and strategy tester."
 readme = "README.md"
+requires-python = ">=3.11"
+authors = [
+    { name = "joaompereira", email = "joaompereira@users.noreply.github.com" },
+]
+dependencies = [
+    "numpy>=2.1,<3",
+]
 
-[tool.poetry.dependencies]
-python = "^3.11"
-numpy = "^1.26"
-numba = "^0.60.0"
-jupyter = "^1.1.1"
-scipy = "^1.14.1"
+[project.optional-dependencies]
+numba = ["numba>=0.61"]
+notebook = ["jupyter>=1.1"]
 
-
-[build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+[tool.uv]
+package = false

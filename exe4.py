@@ -1,14 +1,18 @@
+"""Inversion-counting utility retained as a small standalone example."""
+
 import numpy as np
 
 def solution(A):
+    """Return the number of inversions in ``A``."""
     return count_inversion(np.array(A))[1]
 
 def count_inversion(a):
+    """Return a sorted copy of ``a`` and its number of strict inversions."""
     n = len(a)
     if n <= 1:
         return a, 0
     elif n == 2:
-        if a[1] > a[0]:
+        if a[1] >= a[0]:
             return a, 0
         else:
             return np.flip(a), 1
