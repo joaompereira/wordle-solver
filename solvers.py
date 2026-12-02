@@ -1,9 +1,11 @@
 """Word scoring, guess-selection strategies, and solution-matrix generation."""
 
+import sys
+
 import numpy as np
 import pickle
 from pathlib import Path
-from compiler_options import compiler_decorator, prange
+from compiler_options import compiler_decorator, prange, objmode
 
 def word_checker(test_word, true_word):
     """Return Wordle feedback for a five-letter guess and target."""
@@ -69,13 +71,171 @@ def word_table(words, words_before):
     encoded_words = remove_accents(words).view(np.int32).reshape(-1, 5)
     return _build_feedback_table(encoded_words, words_before)
 
+
+def _resolve_feedback_table(words, n_bestwords, table):
+    """Reuse a shape-compatible table for the same word ordering or build one."""
+    if table is None:
+        return word_table(words, n_bestwords)
+    if not isinstance(table, np.ndarray):
+        raise TypeError("table must be a NumPy array")
+    if table.shape != (len(words), n_bestwords):
+        raise ValueError(
+            "table shape must match the guess list and number of solutions"
+        )
+    return table
+
+
+def _group_identical_candidate_masks(candidate_masks):
+    """Return unique candidate masks and their multiplicities."""
+    if candidate_masks.shape[0] <= 1:
+        return candidate_masks, [1] * candidate_masks.shape[0]
+
+    states = []
+    multiplicities = []
+    state_indices = {}
+    for mask in candidate_masks:
+        key = mask.tobytes()
+        state_index = state_indices.get(key)
+        if state_index is None:
+            state_indices[key] = len(states)
+            states.append(mask)
+            multiplicities.append(1)
+        else:
+            multiplicities[state_index] += 1
+
+    return states, multiplicities
+
+
+@compiler_decorator()
+def _group_feedback_positions(feedback_values):
+    """Group local candidate positions by feedback code in one pass."""
+    bucket_counts = np.bincount(feedback_values, minlength=243)
+    bucket_offsets = np.empty(244, dtype=np.int64)
+    bucket_offsets[0] = 0
+    for bucket in range(243):
+        bucket_offsets[bucket + 1] = bucket_offsets[bucket] + bucket_counts[bucket]
+
+    grouped_positions = np.empty(feedback_values.shape[0], dtype=np.int64)
+    next_position = bucket_offsets[:-1].copy()
+    for position in range(feedback_values.shape[0]):
+        bucket = feedback_values[position]
+        grouped_positions[next_position[bucket]] = position
+        next_position[bucket] += 1
+
+    return bucket_counts, bucket_offsets, grouped_positions
+
+
+@compiler_decorator()
+def _solve_candidate_bucket_in_two_guesses(
+    table,
+    candidate_indices,
+    guess_indices,
+    guess_buckets,
+    solution_matrix,
+    level,
+):
+    """Solve a small bucket optimally when a candidate guess gives a sharp split."""
+    candidate_count = candidate_indices.shape[0]
+    if candidate_count > 244:
+        return -1, solution_matrix, False
+
+    best_pair_guess = -1
+    best_pair_pattern = -1
+    selected_guess = -1
+    selected_pair_pattern = -1
+
+    for guess_index in candidate_indices:
+        guess_row = np.searchsorted(guess_indices, guess_index)
+        if (
+            guess_row >= guess_indices.shape[0]
+            or guess_indices[guess_row] != guess_index
+        ):
+            continue
+
+        bucket_counts = guess_buckets[guess_row]
+        if bucket_counts[242] != 1:
+            continue
+
+        pair_pattern = -1
+        valid_split = True
+        for pattern in range(243):
+            count = bucket_counts[pattern]
+            if count > 2:
+                valid_split = False
+                break
+            if count == 2:
+                if pair_pattern != -1:
+                    valid_split = False
+                    break
+                pair_pattern = pattern
+
+        if not valid_split:
+            continue
+
+        if pair_pattern == -1:
+            selected_guess = guess_index
+            break
+        if best_pair_guess == -1:
+            best_pair_guess = guess_index
+            best_pair_pattern = pair_pattern
+
+    if selected_guess == -1:
+        selected_guess = best_pair_guess
+        selected_pair_pattern = best_pair_pattern
+    if selected_guess == -1:
+        return -1, solution_matrix, False
+
+    if (
+        selected_pair_pattern != -1
+        and level + 2 >= solution_matrix.shape[1]
+    ):
+        return -1, solution_matrix, False
+    if (
+        selected_pair_pattern == -1
+        and candidate_count > 1
+        and level + 1 >= solution_matrix.shape[1]
+    ):
+        return -1, solution_matrix, False
+
+    completed_matrix = solution_matrix.copy()
+    for candidate_position in range(candidate_count):
+        for column in range(level, completed_matrix.shape[1]):
+            completed_matrix[candidate_position, column] = -1
+        completed_matrix[candidate_position, level] = selected_guess
+
+    feedback_values = table[selected_guess, candidate_indices]
+    _, bucket_offsets, grouped_positions = _group_feedback_positions(feedback_values)
+    for pattern in range(243):
+        start = bucket_offsets[pattern]
+        stop = bucket_offsets[pattern + 1]
+        if start == stop or pattern == 242:
+            continue
+
+        if stop - start == 1:
+            candidate_position = grouped_positions[start]
+            target_index = candidate_indices[candidate_position]
+            completed_matrix[candidate_position, level + 1] = target_index
+        else:
+            first_position = grouped_positions[start]
+            second_position = grouped_positions[start + 1]
+            first_target = candidate_indices[first_position]
+            second_target = candidate_indices[second_position]
+            completed_matrix[first_position, level + 1] = first_target
+            completed_matrix[second_position, level + 1] = first_target
+            completed_matrix[second_position, level + 2] = second_target
+
+    if selected_pair_pattern == -1:
+        return 2 * candidate_count - 1, completed_matrix, True
+    return 2 * candidate_count, completed_matrix, True
+
+
 @compiler_decorator(parallel=True)
 def _build_feedback_table(lines, words_before):
     """Encode feedback for pre-normalized words represented as letter codes."""
     nw = lines.shape[0]
     table = np.zeros((nw, words_before), dtype=np.ubyte)
 
-    for i in range(nw):
+    for i in prange(nw):
         for j in range(words_before):
             v = _score_encoded_word(lines[i], lines[j])
             s = v[0]
@@ -86,18 +246,29 @@ def _build_feedback_table(lines, words_before):
     return table
 
 @compiler_decorator(parallel=True)
-def count_feedback_buckets(table, subset=None):
-    """Count possible targets in each of the 243 feedback buckets."""
-    nw, nw2 = table.shape
-    bucket_counts = np.empty((nw, 243))
+def count_feedback_buckets(table, subset=None, row_subset=None):
+    """Count feedback buckets, optionally filtering target columns and guess rows."""
+    nw, _ = table.shape
+    if row_subset is None:
+        row_indices = np.arange(nw)
+    else:
+        row_indices = np.nonzero(row_subset)[0]
+    bucket_counts = np.empty((row_indices.shape[0], 243), dtype=np.uint32)
 
     if subset is None:
-        for i in range(nw):
-            bucket_counts[i, :] = np.bincount(table[i, :], minlength=243)
+        for output_row in prange(row_indices.shape[0]):
+            guess_index = row_indices[output_row]
+            bucket_counts[output_row, :] = np.bincount(
+                table[guess_index, :],
+                minlength=243,
+            )
     else:
-        for i in range(nw):
-            v = table[i, :]
-            bucket_counts[i, :] = np.bincount(v[subset], minlength=243)
+        for output_row in prange(row_indices.shape[0]):
+            guess_index = row_indices[output_row]
+            bucket_counts[output_row, :] = np.bincount(
+                table[guess_index, subset],
+                minlength=243,
+            )
 
     return bucket_counts
 
@@ -131,10 +302,10 @@ def max_per_row(M):
 class BucketSolver(WordleSolver):
     """Base strategy that filters candidate words using feedback buckets."""
 
-    def __init__(self, words, n_bestwords):
-        """Precompute feedback and select the strategy's opening guess."""
+    def __init__(self, words, n_bestwords, table=None):
+        """Precompute or reuse feedback and select the opening guess."""
         super().__init__(words, n_bestwords)
-        self.table = word_table(words, n_bestwords)
+        self.table = _resolve_feedback_table(words, n_bestwords, table)
         self.first_word_ind = self.guess_ind_from_cb(np.full((1, self.n_bestwords), True))
         self.first_word = self.words[self.first_word_ind]
 
@@ -172,32 +343,38 @@ class BucketSolver(WordleSolver):
         """Build a recursive guess matrix for the supplied candidate subset."""
         if cb is None:
             i = self.first_word_ind
-            subsets = np.full((243, self.n_bestwords), False)
-            np.put_along_axis(subsets, self.table[i:i+1, :], True, axis=0)
-            solution_matrix = np.full((self.n_bestwords, max_tries), -1)
-            cb_c = np.full(self.n_bestwords, True)
-            ind_cb = np.arange(self.n_bestwords)
+            candidate_indices = np.arange(self.n_bestwords)
         else:
             i = self.guess_ind_from_cb(cb.reshape(1, -1))
-            nwb = np.count_nonzero(cb)
-            subsets = np.full((243, nwb), False)
-            np.put_along_axis(subsets, self.table[i:i+1, cb], True, axis=0)
-            solution_matrix = np.full((nwb, max_tries), -1)
-            ind_cb = np.nonzero(cb)[0]
-            cb_c = cb.copy()
+            candidate_indices = np.nonzero(cb)[0]
 
+        solution_matrix = np.full((candidate_indices.shape[0], max_tries), -1)
         if max_tries >= 1:
             solution_matrix[:, 0] = i
         if max_tries <= 1:
             return solution_matrix
 
-        nzss = np.count_nonzero(subsets, axis=1)
-        for j in np.nonzero(nzss)[0]:
-            if nzss[j] == 1:
-                solution_matrix[subsets[j], 1] = ind_cb[subsets[j]]
+        feedback_values = self.table[i, candidate_indices]
+        bucket_counts, bucket_offsets, grouped_positions = (
+            _group_feedback_positions(feedback_values)
+        )
+        for pattern in range(243):
+            start = bucket_offsets[pattern]
+            stop = bucket_offsets[pattern + 1]
+            if start == stop:
+                continue
+            if bucket_counts[pattern] == 1:
+                row = grouped_positions[start]
+                solution_matrix[row, 1] = candidate_indices[row]
             else:
-                cb_c[cb] = subsets[j]
-                solution_matrix[subsets[j], 1:] = self.get_solution_matrix(cb_c, max_tries - 1)
+                bucket_positions = grouped_positions[start:stop]
+                child_candidates = candidate_indices[bucket_positions]
+                child_subset = np.zeros(self.n_bestwords, dtype=np.bool_)
+                child_subset[child_candidates] = True
+                solution_matrix[bucket_positions, 1:] = self.get_solution_matrix(
+                    child_subset,
+                    max_tries - 1,
+                )
 
         return solution_matrix
 
@@ -205,10 +382,10 @@ class BucketSolver(WordleSolver):
 class EntropySolver_(WordleSolver):
     """Entropy strategy with direct candidate-state management."""
 
-    def __init__(self, words, n_bestwords):
-        """Precompute feedback and choose the maximum-entropy first guess."""
+    def __init__(self, words, n_bestwords, table=None):
+        """Precompute or reuse feedback and choose the first guess."""
         super().__init__(words, n_bestwords)
-        self.table = word_table(words, n_bestwords)
+        self.table = _resolve_feedback_table(words, n_bestwords, table)
         buckets = count_feedback_buckets(self.table)
         self.first_word_ind = calculate_entropy(buckets / self.n_bestwords).argmax()
         self.first_word = self.words[self.first_word_ind]
@@ -235,10 +412,21 @@ class EntropySolver_(WordleSolver):
             guess_ind = np.nonzero(self.cb[j])[0][0]
         else:
             entropy = np.zeros((self.n_words))
-            for j in np.nonzero(self.still)[0]:
-                buckets = count_feedback_buckets(self.table, self.cb[j])
-                entropy += calculate_entropy(buckets / scb[j])
-                entropy[:self.n_bestwords][self.cb[j]] += (np.log(scb[j]) / scb[j])
+            candidate_masks, multiplicities = _group_identical_candidate_masks(
+                self.cb[self.still]
+            )
+            for candidate_mask, multiplicity in zip(
+                candidate_masks,
+                multiplicities,
+            ):
+                candidate_count = np.count_nonzero(candidate_mask)
+                buckets = count_feedback_buckets(self.table, candidate_mask)
+                entropy += multiplicity * calculate_entropy(
+                    buckets / candidate_count
+                )
+                entropy[:self.n_bestwords][candidate_mask] += (
+                    multiplicity * np.log(candidate_count) / candidate_count
+                )
 
             guess_ind = entropy.argmax()
 
@@ -251,12 +439,20 @@ class EntropySolver(BucketSolver):
 
     def guess_ind_from_cb(self, cb):
         """Rank guesses by summed entropy over the candidate subsets."""
-        scb = np.count_nonzero(cb, axis=1)
         entropy = np.zeros(self.n_words)
-        for j in range(cb.shape[0]):
-            buckets = count_feedback_buckets(self.table, cb[j])
-            entropy += calculate_entropy(buckets / scb[j])
-            entropy[:self.n_bestwords][cb[j]] += (np.log(scb[j]) / scb[j])
+        candidate_masks, multiplicities = _group_identical_candidate_masks(cb)
+        for candidate_mask, multiplicity in zip(
+            candidate_masks,
+            multiplicities,
+        ):
+            candidate_count = np.count_nonzero(candidate_mask)
+            buckets = count_feedback_buckets(self.table, candidate_mask)
+            entropy += multiplicity * calculate_entropy(
+                buckets / candidate_count
+            )
+            entropy[:self.n_bestwords][candidate_mask] += (
+                multiplicity * np.log(candidate_count) / candidate_count
+            )
 
         return entropy.argmax()
 
@@ -266,19 +462,27 @@ class EntropyRSolver(BucketSolver):
     def guess_ind_from_cb(self, cb):
         """Rank guesses using entropy, solved buckets, and bucket count."""
         entropy = np.zeros(self.n_words)
-        for j in range(cb.shape[0]):
-            buckets = count_feedback_buckets(self.table, cb[j])
-            entropy += calculate_entropy(buckets) / np.log(200) + buckets[:, 242] + np.count_nonzero(buckets, axis=1)
+        candidate_masks, multiplicities = _group_identical_candidate_masks(cb)
+        for candidate_mask, multiplicity in zip(
+            candidate_masks,
+            multiplicities,
+        ):
+            buckets = count_feedback_buckets(self.table, candidate_mask)
+            entropy += multiplicity * (
+                calculate_entropy(buckets) / np.log(200)
+                + buckets[:, 242]
+                + np.count_nonzero(buckets, axis=1)
+            )
 
         return entropy.argmax()
 
 class MinMaxSolver_(WordleSolver):
     """Minimize the largest feedback bucket using direct state management."""
 
-    def __init__(self, words, n_bestwords):
-        """Precompute feedback and choose the minimax opening guess."""
+    def __init__(self, words, n_bestwords, table=None):
+        """Precompute or reuse feedback and choose the minimax opening guess."""
         super().__init__(words, n_bestwords)
-        self.table = word_table(words, n_bestwords)
+        self.table = _resolve_feedback_table(words, n_bestwords, table)
         buckets = count_feedback_buckets(self.table)
         self.first_word_ind = np.max(buckets, axis=1).argmin()
         self.first_word = self.words[self.first_word_ind]
@@ -305,10 +509,19 @@ class MinMaxSolver_(WordleSolver):
             guess_ind = np.nonzero(self.cb[j])[0][0]
         else:
             log_bag = np.zeros((self.n_words))
-            for j in np.nonzero(self.still)[0]:
-                buckets = count_feedback_buckets(self.table, self.cb[j])
-                log_bag += -np.log(np.max(buckets, axis=1))
-                log_bag[:self.n_bestwords][self.cb[j]] += (np.log(scb[j]) / scb[j])
+            candidate_masks, multiplicities = _group_identical_candidate_masks(
+                self.cb[self.still]
+            )
+            for candidate_mask, multiplicity in zip(
+                candidate_masks,
+                multiplicities,
+            ):
+                candidate_count = np.count_nonzero(candidate_mask)
+                buckets = count_feedback_buckets(self.table, candidate_mask)
+                log_bag += multiplicity * -np.log(np.max(buckets, axis=1))
+                log_bag[:self.n_bestwords][candidate_mask] += (
+                    multiplicity * np.log(candidate_count) / candidate_count
+                )
 
             guess_ind = log_bag.argmax()
 
@@ -321,11 +534,17 @@ class MinMaxSolver(BucketSolver):
     def guess_ind_from_cb(self, cb):
         """Rank guesses by the largest bucket across candidate subsets."""
         log_bag = np.zeros(self.n_words)
-        scb = np.count_nonzero(cb, axis=1)
-        for j in range(cb.shape[0]):
-            buckets = count_feedback_buckets(self.table, cb[j])
-            log_bag += -np.log(np.max(buckets, axis=1))
-            log_bag[:self.n_bestwords][cb[j]] += (np.log(scb[j]) / scb[j])
+        candidate_masks, multiplicities = _group_identical_candidate_masks(cb)
+        for candidate_mask, multiplicity in zip(
+            candidate_masks,
+            multiplicities,
+        ):
+            candidate_count = np.count_nonzero(candidate_mask)
+            buckets = count_feedback_buckets(self.table, candidate_mask)
+            log_bag += multiplicity * -np.log(np.max(buckets, axis=1))
+            log_bag[:self.n_bestwords][candidate_mask] += (
+                multiplicity * np.log(candidate_count) / candidate_count
+            )
 
         return log_bag.argmax()
 
@@ -333,10 +552,10 @@ class MinMaxSolver(BucketSolver):
 class SolutionMatrixSolver(WordleSolver):
     """Follow a precomputed per-target sequence of guess indices."""
 
-    def __init__(self, words, n_bestwords, solution_matrix=None):
-        """Load a solution matrix array or a ``.sm`` file from ``solvers``."""
+    def __init__(self, words, n_bestwords, solution_matrix=None, table=None):
+        """Load a plan and precompute or reuse its feedback table."""
         super().__init__(words, n_bestwords)
-        self.table = word_table(words, n_bestwords)
+        self.table = _resolve_feedback_table(words, n_bestwords, table)
         if isinstance(solution_matrix, np.ndarray):
             self.solution_matrix = solution_matrix
         elif isinstance(solution_matrix, (str, Path)):
@@ -379,7 +598,7 @@ class SolutionMatrixSolver(WordleSolver):
 def _order_guesses_by_entropy_for_subset(table, col_subset, row_subset):
     """Order candidate guesses by entropy for one search state."""
     nw, nwb = table.shape
-    buckets = count_feedback_buckets(table[:, col_subset][row_subset])
+    buckets = count_feedback_buckets(table, col_subset, row_subset)
     bmorethanone = np.count_nonzero(buckets, axis=1) > 1
     row_subset[row_subset] = bmorethanone
     buckets = buckets[bmorethanone]
@@ -425,10 +644,11 @@ def maximize_solved_words_within_tries_without_matrix(
 
     scb = np.count_nonzero(col_subset)
 
-    buckets = count_feedback_buckets(table[:, col_subset])
+    buckets = count_feedback_buckets(table, col_subset)
     nz_buckets = np.count_nonzero(buckets, axis=1)
     row_subset = nz_buckets > 1
     buckets = buckets[row_subset]
+    candidate_indices = np.nonzero(col_subset)[0]
     if tries-level==1:
         i = nz_buckets.argmax()
         return nz_buckets[i], i
@@ -441,25 +661,27 @@ def maximize_solved_words_within_tries_without_matrix(
     P = P_min
     for i_ in range(max_words_):
         i = ind_ord[i_]
-        nzss = np.zeros(243, dtype=np.int64)
-        subsets = np.full((243, nwb), False)
-        for k in np.nonzero(col_subset)[0]:
-            j = table[i, k]
-            subsets[j, k] = True
-            nzss[j] += 1
+        feedback_values = table[i, candidate_indices]
+        nzss, bucket_offsets, grouped_positions = _group_feedback_positions(
+            feedback_values
+        )
         P_try = nzss[242]
         for j in range(242):
-            if nzss[j] == 0:
+            start = bucket_offsets[j]
+            stop = bucket_offsets[j + 1]
+            if start == stop:
                 continue
             if nzss[j] == 1:
                 P_try += 1
-                ind = np.nonzero(subsets[j])[0][0]
             else:
+                bucket_positions = grouped_positions[start:stop]
+                bucket_subset = np.zeros(nwb, dtype=np.bool_)
+                bucket_subset[candidate_indices[bucket_positions]] = True
                 P_try += maximize_solved_words_within_tries_without_matrix(
                     table,
                     max_words[1:],
                     0,
-                    subsets[j],
+                    bucket_subset,
                     tries,
                     level + 1,
                     print_level,
@@ -496,24 +718,26 @@ def maximize_solved_words_within_tries(
     if tries-level==0:
         row_subset_level = np.full(nw, False)
         row_subset_level[:nwb][col_subset] = True
-        _minimize_expected_guesses_recursive(
+        candidate_indices = np.nonzero(col_subset)[0]
+        _, optimized_subset_matrix = _minimize_expected_guesses_recursive(
             table,
             col_subset=col_subset,
             max_words=max_words,
             level=level,
-            solution_matrix=solution_matrix,
+            solution_matrix=solution_matrix[candidate_indices],
             row_subset_level=row_subset_level,
         )
+        solution_matrix[candidate_indices] = optimized_subset_matrix
         return 1, solution_matrix
 
     solution_matrix_c = solution_matrix.copy()
     scb = np.count_nonzero(col_subset)
 
     if np.all(row_subset_level):
-        buckets = count_feedback_buckets(table[:, col_subset])
+        buckets = count_feedback_buckets(table, col_subset)
         row_subset = np.full(nw, True)
     else:
-        buckets = count_feedback_buckets(table[row_subset_level][:, col_subset])
+        buckets = count_feedback_buckets(table, col_subset, row_subset_level)
         row_subset = row_subset_level.copy()
     nz_buckets = np.count_nonzero(buckets, axis=1)
     nzbgt1 = nz_buckets > 1
@@ -531,34 +755,38 @@ def maximize_solved_words_within_tries(
     max_words_ = ind_ord.shape[0]
     if max_words[0] > 0:
         max_words_ = min(max_words_, max_words[0])
+    candidate_indices = np.nonzero(col_subset)[0]
     P = P_min
     for i_ in range(max_words_):
         if P > scb:
             return P, solution_matrix
         i = ind_ord[i_]
-        nzss = np.zeros(243, dtype=np.int64)
-        subsets = np.full((243, nwb), False)
-        for k in np.nonzero(col_subset)[0]:
-            j = table[i, k]
-            subsets[j, k] = True
-            nzss[j] += 1
+        feedback_values = table[i, candidate_indices]
+        nzss, bucket_offsets, grouped_positions = _group_feedback_positions(
+            feedback_values
+        )
         P_try = nzss[242]
         at_most = scb - nzss[242]
         for j in range(242):
-            if nzss[j] == 0:
+            start = bucket_offsets[j]
+            stop = bucket_offsets[j + 1]
+            if start == stop:
                 continue
             at_most -= nzss[j]
+            bucket_positions = grouped_positions[start:stop]
             if nzss[j] == 1:
                 P_try += 1
-                ind = np.nonzero(subsets[j])[0][0]
-                solution_matrix_c[ind, level + 1] = ind
+                target_index = candidate_indices[bucket_positions[0]]
+                solution_matrix_c[target_index, level + 1] = target_index
             else:
+                bucket_subset = np.zeros(nwb, dtype=np.bool_)
+                bucket_subset[candidate_indices[bucket_positions]] = True
                 P_try += maximize_solved_words_within_tries(
                     table,
                     max_words[1:],
                     P - at_most - P_try,
                     np.full(0, True),
-                    subsets[j],
+                    bucket_subset,
                     tries,
                     level + 1,
                     solution_matrix_c,
@@ -572,13 +800,42 @@ def maximize_solved_words_within_tries(
 
         if P_try > P:
             P = P_try
-            for j in col_subset.nonzero()[0]:
+            for j in candidate_indices:
                 solution_matrix[j, level + 1:] = solution_matrix_c[j, level + 1:]
                 solution_matrix[j, level] = i
             if level <= print_level:
                 print(level, i_, scb, P, i)
 
     return P, solution_matrix
+
+_EXPECTED_CACHE_MAX_ENTRIES = 8192
+_EXPECTED_CACHE_MAX_CANDIDATES = 32
+
+
+@compiler_decorator()
+def _new_expected_guess_cache():
+    """Create a Numba-compatible cache for one expected-guesses search."""
+    return {"": (0.0, False, np.empty((0, 0), dtype=np.int64))}
+
+
+@compiler_decorator()
+def _finish_expected_guess_state(cache, cache_key, E, E_max, matrix, level):
+    """Remember an exact solution or a bound established by a cutoff."""
+    if cache is not None and cache_key != "" and 0 < E < 2**53:
+        exact = E < E_max
+        if cache_key in cache:
+            previous, previous_exact, _ = cache[cache_key]
+            if previous_exact or (not exact and previous >= E):
+                return E, matrix
+        elif len(cache) >= _EXPECTED_CACHE_MAX_ENTRIES + 1:
+            return E, matrix
+        if exact:
+            suffix = matrix[:, level:].copy()
+        else:
+            suffix = np.empty((0, 0), dtype=np.int64)
+        cache[cache_key] = (float(E), exact, suffix)
+    return E, matrix
+
 
 def minimize_expected_guesses(
     table,
@@ -587,6 +844,7 @@ def minimize_expected_guesses(
     row_subset=np.full(0, True),
     print_level=1,
     save_to=None,
+    words=None,
 ):
     """Minimize expected guesses and optionally save the resulting matrix."""
     E, solution_matrix = _minimize_expected_guesses_recursive(
@@ -595,6 +853,8 @@ def minimize_expected_guesses(
         E_max,
         row_subset_level=row_subset,
         print_level=print_level,
+        words=words,
+        cache=_new_expected_guess_cache(),
     )
 
     max_tries = 0
@@ -628,84 +888,217 @@ def _minimize_expected_guesses_recursive(
     solution_matrix=np.zeros((0, 0), dtype=np.int64),
     print_level=1,
     row_subset_level=np.full(0, True),
+    words=None,
+    cache=None,
 ):
-    """Recursively minimize total guesses across candidate targets."""
+    """Recursively minimize total guesses, storing rows only for active targets.
+
+    At each call, solution-matrix rows correspond to the sorted indices in
+    ``col_subset``; recursive children receive only the rows for their bucket.
+    """
     nw, nwb = table.shape
     if row_subset.shape[0] == 0:
         row_subset = np.full(nw, True)
     if col_subset.shape[0] == 0:
         col_subset = np.full(nwb, True)
     row_subset = np.copy(row_subset)
+    candidate_indices = np.nonzero(col_subset)[0]
     if solution_matrix.shape[0]==0:
-        solution_matrix = np.full((nwb, 10), -1)
+        solution_matrix = np.full((candidate_indices.shape[0], 10), -1)
 
-    solution_matrix_c = solution_matrix.copy()
     scb = np.count_nonzero(col_subset)
     E = E_max
+
+    cache_key = ""
+    if (
+        cache is not None
+        and level > 0
+        and scb <= _EXPECTED_CACHE_MAX_CANDIDATES
+        and np.all(row_subset_level)
+    ):
+        # Removed ancestor guesses cannot split any descendant subset either.
+        cache_key = str(level) + ":"
+        for candidate_index in candidate_indices:
+            cache_key += str(candidate_index) + ","
+        if cache_key in cache:
+            cached_E, exact, suffix = cache[cache_key]
+            if cached_E >= E_max:
+                return E_max, solution_matrix
+            if exact:
+                solution_matrix[:, level:] = suffix
+                return int(cached_E), solution_matrix
+
+    solution_matrix_c = solution_matrix.copy()
 
     if np.all(row_subset_level):
         row_subset_ = row_subset
     else:
         row_subset_ = row_subset & row_subset_level
 
-    buckets = count_feedback_buckets(table[:, col_subset][row_subset_])
-    bmorethanone = np.count_nonzero(buckets, axis=1) > 1
-    row_subset_[row_subset_] = bmorethanone
-    buckets = buckets[bmorethanone]
-    ind_ord = np.nonzero(row_subset_)[0][_order_guesses_by_scaled_entropy(buckets)]
+    uncapped = max_words[0] == 0
+    candidate_guess_mask = np.zeros(nw, dtype=np.bool_)
+    candidate_guess_mask[:nwb] = col_subset
+    group_count = 2 if uncapped else 1
 
-    max_words_ = np.count_nonzero(row_subset_)
-    if max_words[0] > 0:
-        max_words_ = min(max_words_, max_words[0])
-    for i_ in range(max_words_):
-        if E <= 2 * scb - 2:
-            return E, solution_matrix
-        elif (E <= 2 * scb) and i_ > 0:
-            return E, solution_matrix
-        i = ind_ord[i_]
-        E_try = scb
-        nzss = np.zeros(243, dtype=np.int64)
-        subsets = np.full((243, nwb), False)
-        nzssgt0 = 0
-        for k in np.nonzero(col_subset)[0]:
-            j = table[i, k]
-            subsets[j, k] = True
-            nzss[j] += 1
-            if nzss[j] == 1:
-                nzssgt0 += 1
-        at_least = 2*scb - nzssgt0 - nzss[242]
-        for j in range(242):
-            if nzss[j] == 0:
-                continue
-            at_least -= 2 * nzss[j] - 1
-            if nzss[j] <= 2:
-                E_try += 2 * nzss[j] - 1
-                inds = np.nonzero(subsets[j])[0]
-                solution_matrix_c[inds[0], level + 1] = inds[0]
-                if nzss[j] == 2:
-                    solution_matrix_c[inds[1], level + 1] = inds[0]
-                    solution_matrix_c[inds[1], level + 2] = inds[1]
+    for group in range(group_count):
+        if uncapped:
+            if group == 0:
+                group_mask = row_subset_ & candidate_guess_mask
             else:
-                E_try += _minimize_expected_guesses_recursive(
+                group_mask = row_subset_ & ~candidate_guess_mask
+        else:
+            group_mask = row_subset_.copy()
+
+        guess_indices = np.nonzero(group_mask)[0]
+        if guess_indices.shape[0] == 0:
+            continue
+        buckets = count_feedback_buckets(table, col_subset, group_mask)
+        if group == 0:
+            shortcut_total, shortcut_matrix, shortcut_found = (
+                _solve_candidate_bucket_in_two_guesses(
                     table,
-                    max_words[1:],
-                    E - E_try - at_least,
-                    row_subset,
-                    subsets[j],
-                    level + 1,
-                    solution_matrix_c,
-                )[0]
+                    candidate_indices,
+                    guess_indices,
+                    buckets,
+                    solution_matrix,
+                    level,
+                )
+            )
+            if shortcut_found:
+                if shortcut_total < E:
+                    return _finish_expected_guess_state(
+                        cache, cache_key, shortcut_total, E_max,
+                        shortcut_matrix, level,
+                    )
+                return _finish_expected_guess_state(
+                    cache, cache_key, E, E_max, solution_matrix, level,
+                )
 
-            if E_try + at_least >= E:
-                E_try = E
+        bmorethanone = np.count_nonzero(buckets, axis=1) > 1
+        row_subset_[guess_indices[~bmorethanone]] = False
+        guess_indices = guess_indices[bmorethanone]
+        buckets = buckets[bmorethanone]
+        lower_bounds = np.empty(buckets.shape[0], dtype=np.int64)
+        for guess_row in range(buckets.shape[0]):
+            # N initial guesses plus 2*m - 1 for each unsolved bucket of size m.
+            lower_bounds[guess_row] = (
+                3 * scb
+                - np.count_nonzero(buckets[guess_row])
+                - int(buckets[guess_row, 242])
+            )
+
+        if uncapped:
+            viable = lower_bounds < E
+            guess_indices = guess_indices[viable]
+            buckets = buckets[viable]
+            lower_bounds = lower_bounds[viable]
+        if guess_indices.shape[0] == 0:
+            continue
+
+        order = _order_guesses_by_scaled_entropy(buckets)
+        ind_ord = guess_indices[order]
+        lower_bounds = lower_bounds[order]
+        max_words_ = ind_ord.shape[0]
+        if not uncapped:
+            max_words_ = min(max_words_, max_words[0])
+        progress_stride = max(1, max_words_ // 100)
+        best_lower_bound = np.min(lower_bounds[:max_words_])
+
+        for i_ in range(max_words_):
+            if E <= best_lower_bound:
                 break
+            if E <= 2 * scb - 2:
+                return _finish_expected_guess_state(
+                    cache, cache_key, E, E_max, solution_matrix, level,
+                )
+            elif (E <= 2 * scb) and i_ > 0:
+                return _finish_expected_guess_state(
+                    cache, cache_key, E, E_max, solution_matrix, level,
+                )
+            if lower_bounds[i_] >= E:
+                continue
+            i = ind_ord[i_]
+            if (
+                level == 0
+                and print_level >= 0
+                and (i_ % progress_stride == 0 or i_ == max_words_ - 1)
+            ):
+                with objmode():
+                    print(
+                        "Expected-guesses search: opening guess",
+                        i_ + 1,
+                        "of",
+                        max_words_,
+                        "(group",
+                        group + 1,
+                        "of",
+                        group_count,
+                        "; word index",
+                        i,
+                        ")",
+                        words[i] if words is not None else "",
+                        flush=True,
+                    )
+            E_try = scb
+            feedback_values = table[i, candidate_indices]
+            nzss, bucket_offsets, grouped_positions = _group_feedback_positions(
+                feedback_values
+            )
+            nzssgt0 = np.count_nonzero(nzss)
+            at_least = 2*scb - nzssgt0 - nzss[242]
+            unsolved_patterns = np.nonzero(nzss[:242])[0]
+            bucket_order = np.argsort(nzss[unsolved_patterns], kind="mergesort")
+            for j in unsolved_patterns[bucket_order]:
+                start = bucket_offsets[j]
+                stop = bucket_offsets[j + 1]
+                at_least -= 2 * nzss[j] - 1
+                bucket_positions = grouped_positions[start:stop]
+                if nzss[j] <= 2:
+                    E_try += 2 * nzss[j] - 1
+                    first_position = bucket_positions[0]
+                    first_target = candidate_indices[first_position]
+                    solution_matrix_c[first_position, level + 1] = first_target
+                    if nzss[j] == 2:
+                        second_position = bucket_positions[1]
+                        second_target = candidate_indices[second_position]
+                        solution_matrix_c[second_position, level + 1] = first_target
+                        solution_matrix_c[second_position, level + 2] = second_target
+                else:
+                    bucket_subset = np.zeros(nwb, dtype=np.bool_)
+                    bucket_subset[candidate_indices[bucket_positions]] = True
+                    child_E, child_matrix = _minimize_expected_guesses_recursive(
+                        table,
+                        max_words[1:],
+                        E - E_try - at_least,
+                        row_subset,
+                        bucket_subset,
+                        level + 1,
+                        solution_matrix_c[bucket_positions],
+                        print_level,
+                        np.full(0, True),
+                        words,
+                        cache,
+                    )
+                    solution_matrix_c[bucket_positions] = child_matrix
+                    E_try += child_E
 
-        if E_try < E:
-            E = E_try
-            for j in col_subset.nonzero()[0]:
-                solution_matrix[j, level+1:] = solution_matrix_c[j, level+1:]
-                solution_matrix[j, level] = i
-            if level <= print_level:
-                print(level, i_, scb, E, i)
+                if E_try + at_least >= E:
+                    E_try = E
+                    break
 
-    return E, solution_matrix
+            if E_try < E:
+                E = E_try
+                for candidate_position in range(candidate_indices.shape[0]):
+                    solution_matrix[candidate_position, level+1:] = (
+                        solution_matrix_c[candidate_position, level+1:]
+                    )
+                    solution_matrix[candidate_position, level] = i
+                if level <= print_level:
+                    if words is None:
+                        print(level, i_, scb, E, i)
+                    else:
+                        print(level, i_, scb, E, i, words[i])
+
+    return _finish_expected_guess_state(
+        cache, cache_key, E, E_max, solution_matrix, level,
+    )

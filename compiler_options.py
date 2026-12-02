@@ -1,7 +1,7 @@
 """Optional Numba acceleration with pure-Python fallbacks."""
 
 try:
-    from numba import njit as compiler_decorator, prange
+    from numba import njit as compiler_decorator, prange, objmode
 except ModuleNotFoundError as error:
     if error.name != "numba":
         raise
@@ -21,6 +21,7 @@ except ModuleNotFoundError as error:
 
         return decorate
 
+    from contextlib import nullcontext as objmode
     prange = range
     NUMBA_COMPILER = False
 else:

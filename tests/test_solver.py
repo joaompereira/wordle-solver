@@ -11,14 +11,18 @@ from unittest.mock import patch
 
 import numpy as np
 
+import solvers
 from main import WordleTester, word_loader
 from solvers import (
+    BucketSolver,
     EntropyRSolver,
     EntropySolver,
     EntropySolver_,
     MinMaxSolver,
     MinMaxSolver_,
     SolutionMatrixSolver,
+    _group_identical_candidate_masks,
+    calculate_entropy,
     count_feedback_buckets,
     maximize_solved_words_within_tries,
     maximize_solved_words_within_tries_without_matrix,
@@ -45,6 +49,14 @@ class FixedStrategy:
         """Return the next configured guess after feedback."""
         self.guess_calls += 1
         return next(self.guesses)
+
+
+class FirstCandidateSolver(BucketSolver):
+    """Choose the first remaining candidate to exercise matrix recursion."""
+
+    def guess_ind_from_cb(self, cb):
+        """Return the index of the first candidate in the first state."""
+        return np.flatnonzero(cb[0])[0]
 
 
 class WordScoringTests(unittest.TestCase):
@@ -134,6 +146,53 @@ class DatasetTests(unittest.TestCase):
 
 
 class StrategyTests(unittest.TestCase):
+    def test_identical_candidate_masks_are_grouped(self):
+        """Keep multiplicities when collapsing repeated multi-game states."""
+        words = np.array(["apple", "allee", "angle"])
+        table = word_table(words, len(words))
+        strategy = EntropySolver(words, len(words), table=table)
+        candidate_masks = np.array(
+            [
+                [True, False, False],
+                [True, False, False],
+                [False, True, True],
+            ]
+        )
+
+        states, multiplicities = _group_identical_candidate_masks(candidate_masks)
+
+        self.assertEqual(multiplicities, [2, 1])
+        np.testing.assert_array_equal(states[0], candidate_masks[0])
+        np.testing.assert_array_equal(states[1], candidate_masks[2])
+
+        reference_scores = np.zeros(len(words))
+        for mask in candidate_masks:
+            candidate_count = np.count_nonzero(mask)
+            buckets = count_feedback_buckets(table, mask)
+            reference_scores += calculate_entropy(buckets / candidate_count)
+            reference_scores[:len(words)][mask] += (
+                np.log(candidate_count) / candidate_count
+            )
+
+        self.assertEqual(
+            strategy.guess_ind_from_cb(candidate_masks),
+            reference_scores.argmax(),
+        )
+
+        reference_scores = np.zeros(len(words))
+        for mask in candidate_masks:
+            candidate_count = np.count_nonzero(mask)
+            buckets = count_feedback_buckets(table, mask)
+            reference_scores += calculate_entropy(buckets / candidate_count)
+            reference_scores[:len(words)][mask] += (
+                np.log(candidate_count) / candidate_count
+            )
+
+        self.assertEqual(
+            strategy.guess_ind_from_cb(candidate_masks),
+            reference_scores.argmax(),
+        )
+
     def test_strategies_select_a_followup_guess(self):
         """Exercise candidate filtering and entropy without optional SciPy."""
         words = np.array(["apple", "allee", "angle"])
@@ -166,6 +225,48 @@ class StrategyTests(unittest.TestCase):
         feedback = np.array([word_checker("apple", "allee")])
         self.assertEqual(strategy.guess(feedback), "allee")
 
+    def test_feedback_table_can_be_reused(self):
+        """Avoid rebuilding the same table for multiple strategies."""
+        words = np.array(["apple", "allee", "angle"])
+        table = word_table(words, len(words))
+        matrix = np.array([[0, 0], [0, 1], [0, 2]])
+
+        entropy_strategy = EntropySolver(words, len(words), table=table)
+        minimax_strategy = MinMaxSolver(words, len(words), table=table)
+        direct_entropy_strategy = EntropySolver_(
+            words,
+            len(words),
+            table=table,
+        )
+        direct_minimax_strategy = MinMaxSolver_(
+            words,
+            len(words),
+            table=table,
+        )
+        matrix_strategy = SolutionMatrixSolver(
+            words,
+            len(words),
+            matrix,
+            table=table,
+        )
+
+        self.assertIs(entropy_strategy.table, table)
+        self.assertIs(minimax_strategy.table, table)
+        self.assertIs(direct_entropy_strategy.table, table)
+        self.assertIs(direct_minimax_strategy.table, table)
+        self.assertIs(matrix_strategy.table, table)
+        with self.assertRaises(ValueError):
+            EntropySolver(words, len(words), table=table[:, :-1])
+
+    def test_solution_matrix_builder_handles_shared_feedback_buckets(self):
+        """Recurse through a multi-answer bucket using one mask at a time."""
+        words = np.array(["aaaaa", "bbbbb", "ccccc"])
+        strategy = FirstCandidateSolver(words, len(words))
+
+        matrix = strategy.get_solution_matrix(max_tries=3)
+
+        self.assertEqual(matrix.tolist(), [[0, 0, -1], [0, 1, 1], [0, 1, 2]])
+
 
 class OptimizationTests(unittest.TestCase):
     def test_renamed_optimization_helpers_return_expected_shapes(self):
@@ -176,6 +277,14 @@ class OptimizationTests(unittest.TestCase):
         max_words = np.array([3, 2, 1])
 
         self.assertEqual(buckets.shape, (len(words), 243))
+        self.assertEqual(buckets.dtype, np.uint32)
+        self.assertTrue(np.all(buckets.sum(axis=1) == len(words)))
+        guess_mask = np.array([True, False, True])
+        target_mask = np.array([True, False, True])
+        expected_buckets = count_feedback_buckets(table[guess_mask][:, target_mask])
+        subset_buckets = count_feedback_buckets(table, target_mask, guess_mask)
+        np.testing.assert_array_equal(subset_buckets, expected_buckets)
+
         self.assertEqual(
             maximize_solved_words_within_tries_without_matrix(
                 table,
@@ -195,14 +304,264 @@ class OptimizationTests(unittest.TestCase):
         self.assertEqual(solved, len(words))
         self.assertEqual(solution_matrix.shape[0], len(words))
 
+        entropy_solver = EntropySolver(words, len(words), table=table)
+        entropy_matrix = entropy_solver.get_solution_matrix()
+        solution_indices = np.arange(len(words))
+        solved_on_turn = entropy_matrix == solution_indices[:, np.newaxis]
+        self.assertTrue(np.all(np.any(solved_on_turn, axis=1)))
+        entropy_total = int(np.sum(np.argmax(solved_on_turn, axis=1) + 1))
+
         expected, solution_matrix = minimize_expected_guesses(
             table,
             max_words=max_words,
+            E_max=entropy_total + 1,
+            print_level=-1,
+            words=words,
+        )
+        self.assertEqual(expected, 5)
+        self.assertEqual(solution_matrix.shape[0], len(words))
+        self.assertEqual(solution_matrix.tolist(), [[0, -1], [0, 1], [0, 2]])
+
+    def test_candidate_guess_shortcut_handles_one_pair_bucket(self):
+        """Finish a three-answer bucket when a candidate guess leaves one pair."""
+        words = np.array(["aaaaa", "aaaab", "aaaac"])
+        table = word_table(words, len(words))
+
+        total, solution_matrix = minimize_expected_guesses(
+            table,
+            max_words=np.zeros(10, dtype=np.int64),
             E_max=100,
             print_level=-1,
         )
-        self.assertGreater(expected, 0)
-        self.assertEqual(solution_matrix.shape[0], len(words))
+
+        self.assertEqual(total, 6)
+        self.assertEqual(
+            solution_matrix.tolist(),
+            [[0, -1, -1], [0, 1, -1], [0, 1, 2]],
+        )
+
+    def test_candidate_guess_shortcut_handles_a_larger_one_pair_bucket(self):
+        """Use a candidate split with one pair and two singleton outcomes."""
+        words = np.array(["abcde", "fghij", "fghik", "aghij"])
+        table = word_table(words, len(words))
+        allowed_first_guess = np.array([True, False, False, False])
+
+        total, solution_matrix = minimize_expected_guesses(
+            table,
+            row_subset=allowed_first_guess,
+            max_words=np.zeros(10, dtype=np.int64),
+            E_max=100,
+            print_level=-1,
+        )
+
+        self.assertEqual(total, 8)
+        self.assertEqual(
+            solution_matrix.tolist(),
+            [[0, -1, -1], [0, 1, -1], [0, 1, 2], [0, 3, -1]],
+        )
+
+    def test_multiple_pairs_stop_when_the_lower_bound_is_reached(self):
+        """Stop after a multi-pair split proves optimal among allowed guesses."""
+        table = np.zeros((11, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        allowed_guesses = np.zeros(11, dtype=bool)
+        allowed_guesses[:2] = True
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            total, matrix = minimize_expected_guesses(
+                table,
+                row_subset=allowed_guesses,
+                max_words=np.zeros(10, dtype=np.int64),
+                E_max=100,
+                print_level=0,
+            )
+
+        self.assertEqual(total, 26)
+        self.assertTrue(np.all(matrix[:, 0] == 0))
+        self.assertEqual(output.getvalue().count("opening guess"), 1)
+
+    def test_maximum_entropy_multiple_pairs_need_not_be_optimal(self):
+        """A lower-entropy split with a larger bucket can have a lower cost."""
+        words = np.array([
+            "aaaaa", "abbbb", "dacde", "facff", "ggadh", "ijake",
+            "mnoap", "qbraz", "uvbxa", "uvxba", "acbcd",
+        ])
+        table = word_table(words, len(words))
+        allowed_guesses = np.zeros(11, dtype=bool)
+        allowed_guesses[:2] = True
+        buckets = count_feedback_buckets(table, row_subset=allowed_guesses)
+        entropy = calculate_entropy(buckets / 11)
+        self.assertGreater(entropy[0], entropy[1])
+
+        totals = []
+        for allowed in (np.arange(11) == 0, np.arange(11) == 1, allowed_guesses):
+            total, _ = minimize_expected_guesses(
+                table,
+                row_subset=allowed,
+                max_words=np.zeros(10, dtype=np.int64),
+                E_max=100,
+                print_level=-1,
+            )
+            totals.append(total)
+
+        self.assertEqual(totals, [26, 25, 25])
+
+    def test_lower_bound_accounts_for_non_candidate_guesses(self):
+        """A non-answer can beat a candidate with multiple pair buckets."""
+        table = np.zeros((8, 7), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 3]
+        table[7] = [0, 1, 2, 3, 4, 5, 6]
+        allowed_guesses = np.zeros(8, dtype=bool)
+        allowed_guesses[[0, 7]] = True
+
+        for root_cap in (0, 1):
+            with self.subTest(root_cap=root_cap):
+                max_words = np.zeros(10, dtype=np.int64)
+                max_words[0] = root_cap
+                total, matrix = minimize_expected_guesses(
+                    table,
+                    row_subset=allowed_guesses,
+                    max_words=max_words,
+                    E_max=100,
+                    print_level=-1,
+                )
+
+                self.assertEqual(total, 14)
+                self.assertTrue(np.all(matrix[:, 0] == 7))
+
+    def test_entropy_skips_guesses_excluded_by_updated_bound(self):
+        """Filter candidates before ranking and other guesses after candidates."""
+        table = np.zeros((12, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        table[11] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5]
+        allowed_guesses = np.zeros(12, dtype=bool)
+        allowed_guesses[[0, 1, 11]] = True
+        recursive = solvers._minimize_expected_guesses_recursive
+        recursive = getattr(recursive, "py_func", recursive)
+
+        with patch(
+            "solvers._order_guesses_by_scaled_entropy",
+            wraps=solvers._order_guesses_by_scaled_entropy,
+        ) as rank:
+            total, matrix = recursive(
+                table,
+                max_words=np.zeros(10, dtype=np.int64),
+                E_max=28,
+                row_subset_level=allowed_guesses,
+                print_level=-1,
+            )
+
+        self.assertEqual(total, 26)
+        self.assertTrue(np.all(matrix[:, 0] == 0))
+        self.assertEqual(rank.call_count, 1)
+        self.assertEqual(rank.call_args.args[0].shape[0], 1)
+
+    def test_cached_bounds_and_solutions_respect_budget_and_prefix(self):
+        """A failed bound is not an exact result; cached suffixes keep prefixes."""
+        table = np.zeros((12, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        allowed_guesses = np.zeros(12, dtype=bool)
+        allowed_guesses[[0, 11]] = True
+        candidates = np.ones(11, dtype=bool)
+        recursive = solvers._minimize_expected_guesses_recursive
+        recursive = getattr(recursive, "py_func", recursive)
+        cache = solvers._new_expected_guess_cache()
+
+        def search(bound, prefix, rows=allowed_guesses):
+            matrix = np.full((11, 10), -1, dtype=np.int64)
+            matrix[:, 0] = prefix
+            return recursive(
+                table,
+                max_words=np.zeros(10, dtype=np.int64),
+                E_max=bound,
+                row_subset=rows,
+                col_subset=candidates,
+                level=1,
+                solution_matrix=matrix,
+                print_level=-1,
+                cache=cache,
+            )
+
+        with patch(
+            "solvers._order_guesses_by_scaled_entropy",
+            wraps=solvers._order_guesses_by_scaled_entropy,
+        ) as rank:
+            failed_total, failed_matrix = search(26, 10)
+            total, matrix = search(100, 20)
+            reduced_rows = allowed_guesses.copy()
+            reduced_rows[11] = False
+            cached_total, cached_matrix = search(100, 30, reduced_rows)
+            pruned_total, pruned_matrix = search(26, 40)
+
+        self.assertEqual((failed_total, total, cached_total, pruned_total),
+                         (26, 26, 26, 26))
+        self.assertTrue(np.all(failed_matrix[:, 1:] == -1))
+        self.assertTrue(np.all(pruned_matrix[:, 1:] == -1))
+        self.assertTrue(np.all(cached_matrix[:, 0] == 30))
+        np.testing.assert_array_equal(cached_matrix[:, 1:], matrix[:, 1:])
+        self.assertEqual(rank.call_count, 1)
+
+    def test_recursive_matrix_rows_track_only_active_candidates(self):
+        """Preserve global answer rows while recursion uses compact row slices."""
+        words = np.array(["aaaaa", "aaaab", "aaaac", "aaaad", "bbbbb"])
+        table = word_table(words, 4)
+        root_guess_only = np.array([False, False, False, False, True])
+
+        total, solution_matrix = minimize_expected_guesses(
+            table,
+            max_words=np.array([5, 4, 3, 2, 1]),
+            E_max=1000,
+            row_subset=root_guess_only,
+            print_level=-1,
+        )
+
+        self.assertEqual(total, 11)
+        self.assertEqual(
+            solution_matrix.tolist(),
+            [
+                [4, 0, -1, -1],
+                [4, 1, -1, -1],
+                [4, 0, 2, -1],
+                [4, 0, 2, 3],
+            ],
+        )
+
+    def test_recursive_buckets_are_visited_smallest_first(self):
+        """Visit nonempty unsolved buckets by size, breaking ties by feedback."""
+        table = np.zeros((12, 12), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3]
+        allowed_guesses = np.zeros(12, dtype=bool)
+        allowed_guesses[0] = True
+        recursive = solvers._minimize_expected_guesses_recursive
+        parent = getattr(recursive, "py_func", recursive)
+        visited = []
+
+        def trace_child(*args, **kwargs):
+            if args[5] == 1:
+                visited.append(np.flatnonzero(args[4]).tolist())
+            return parent(*args, **kwargs)
+
+        with patch("solvers._minimize_expected_guesses_recursive", trace_child):
+            total, matrix = parent(
+                table,
+                max_words=np.zeros(10, dtype=np.int64),
+                E_max=100,
+                row_subset_level=allowed_guesses,
+                print_level=-1,
+            )
+
+        self.assertEqual(visited, [[5, 6, 7], [8, 9, 10], [1, 2, 3, 4]])
+        self.assertEqual(total, 35)
+        self.assertEqual(
+            sum(np.flatnonzero(matrix[i] == i)[0] + 1 for i in range(12)),
+            total,
+        )
 
 
 if __name__ == "__main__":

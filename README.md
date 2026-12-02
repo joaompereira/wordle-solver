@@ -86,9 +86,64 @@ strategy = solvers.SolutionMatrixSolver(
 )
 ```
 
+The feedback table is the same for every strategy that uses the same word
+list and ordering. Build it once and pass it to multiple solvers with `table=`
+to avoid recomputing it:
+
+```python
+table = solvers.word_table(tester.words, tester.n_bestwords)
+entropy_strategy = solvers.EntropySolver(
+    tester.words, tester.n_bestwords, table=table
+)
+minimax_strategy = solvers.MinMaxSolver(
+    tester.words, tester.n_bestwords, table=table
+)
+```
+
+Use the exact same `words` order to build and reuse a table; matching shapes
+alone cannot detect a different ordering.
+
 Advanced helpers in `solvers.py` build feedback tables and calculate
 expected-tries or solve-count solution matrices. These searches can be
 computationally expensive for large word lists.
+
+## Generate optimized strategies
+
+From the repository root, these are the three commands for the default
+`wordle` dataset:
+
+```powershell
+uv run python minimize_expected_guesses.py --dataset wordle
+uv run python maximize_solved_words_within_tries.py --dataset wordle --tries 2
+uv run python maximize_solved_words_within_tries.py --dataset wordle --tries 3
+```
+
+The first command reports the mean guesses and saves
+`solvers/wordle-min-expected.sm`. The other two report the fraction of
+possible answers solved within the requested number of guesses and save
+`solvers/wordle-max-2-tries.sm` and `solvers/wordle-max-3-tries.sm`.
+Probabilities assume all listed solutions are equally likely.
+
+The searches are uncapped by default and may take a long time. To limit the
+number of guesses considered at each depth, add `--max-words` followed by the
+limits, for example `--max-words 100 30 15 6 2 1 1 1 1`. A capped search can
+be faster, but may miss the globally best strategy. Use `--dataset termooo`
+to run the same commands on the other built-in list.
+
+The minimum-expected-guesses script first builds a fixed entropy-based
+strategy, totals its guesses over all solutions, and uses that total plus one
+as the initial search bound. This is only a starting bound; the exact search
+still tries to find a lower total. You can override it with `--e-max`.
+
+By default the scripts print the final summary but suppress search progress.
+They always announce dataset loading, feedback-table generation, and search
+startup. Add `--print-level 0` to show periodic opening-guess progress, or
+`--print-level 1` or higher to also show improvements at deeper recursion
+levels. For example:
+
+```powershell
+uv run python maximize_solved_words_within_tries.py --dataset wordle --tries 3 --print-level 0
+```
 
 ## How the math works
 
@@ -214,10 +269,51 @@ total cost for a first guess =
     + best follow-up cost for each unsolved feedback bucket
 ```
 
+For each guess, nonempty unsolved feedback buckets are processed from smallest
+to largest, with feedback code breaking ties. Singleton and pair buckets are
+solved directly; larger buckets are searched recursively. The search may
+stop early when the remaining buckets cannot improve the current best total.
+
 It assumes every remaining answer is equally likely. Therefore the result's
 total divided by the number of answers is the average guesses per game.
 `E_max` is a starting upper bound the search uses to discard strategies that
 cannot improve the result; it is not a limit on the number of turns.
+
+Before entropy ranking a bucket with up to 244 answers, the optimizer checks
+candidate words for a particularly strong split. If one candidate guess
+produces only singleton feedback buckets, it solves this state in `2 * N - 1`
+total guesses (`N` is the number of remaining answers), which is the best
+possible. If the split has only singletons plus one pair, its total is `2 * N`,
+also optimal unless another allowed candidate gives the all-singleton split.
+No other allowed first guess can beat these totals: a guess that is not one
+of the remaining answers needs at least two guesses for every answer. This
+shortcut can finish buckets without calculating entropy for every legal
+guess.
+
+For the remaining guesses, the search also computes a lower bound from each
+feedback partition. A bucket of `m` unsolved answers needs at least `2 * m - 1`
+additional guesses: at most one answer can be solved on the next guess, and
+every other answer needs at least two more. Adding these bounds to the `N`
+guesses already made gives a lower bound for each opening. It is exact when
+all unsolved buckets have at most two answers. A guess is skipped if its bound
+cannot improve the best result, and the search stops when the best result
+reaches every remaining guess's bound. These bounds also apply recursively.
+Maximum entropy alone does not guarantee minimum expected guesses, even when
+its buckets are all singletons or pairs.
+
+In an uncapped search, the optimizer ranks remaining answer words first. It
+counts their feedback buckets and filters out guesses whose lower bound cannot
+improve the current total before calculating entropy. After searching those
+answers, it repeats the process for other legal guesses using the updated
+bound. Entropy is still calculated for a whole surviving group at once, so a
+bound improvement within that group cannot avoid its earlier entropy work.
+With a per-depth cap, all guesses retain the original global entropy ranking
+so the cap applies to the same guesses as before.
+
+The expected-guesses search also caches small recursive answer sets within a
+single run. It reuses solved subtrees when the same set occurs again at the
+same depth, and reuses a failed search only as a lower bound, not as a solution.
+The cache holds at most 8,192 states with up to 32 answers each.
 
 Here is the complete three-word example:
 
