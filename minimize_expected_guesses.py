@@ -54,6 +54,23 @@ def main():
         ),
     )
     parser.add_argument(
+        "--first-guesses",
+        nargs="+",
+        metavar="WORD",
+        help=(
+            "try these valid opening guesses first, in the supplied order; "
+            "they count toward any root --max-words limit"
+        ),
+    )
+    parser.add_argument(
+        "--evaluate-first-guesses",
+        action="store_true",
+        help=(
+            "evaluate each --first-guesses word without pruning and print its "
+            "total and expected guesses; use a larger --e-max for weak words"
+        ),
+    )
+    parser.add_argument(
         "--print-level",
         type=int,
         default=-1,
@@ -67,11 +84,23 @@ def main():
     max_words = _max_words_from_args(parser, args.max_words)
     if args.e_max is not None and args.e_max <= 0:
         parser.error("--e-max must be positive")
+    if args.evaluate_first_guesses and not args.first_guesses:
+        parser.error("--evaluate-first-guesses requires --first-guesses")
 
     print(f"Loading dataset: {args.dataset}", flush=True)
     tester = WordleTester(args.dataset)
     if tester.n_bestwords == 0:
         parser.error("the dataset contains no solution words")
+
+    first_guesses = []
+    if args.first_guesses:
+        word_indices = {word: index for index, word in enumerate(tester.words)}
+        missing = [word for word in args.first_guesses if word not in word_indices]
+        if missing:
+            parser.error("unknown --first-guesses words: " + ", ".join(missing))
+        if len(set(args.first_guesses)) != len(args.first_guesses):
+            parser.error("--first-guesses must not contain duplicates")
+        first_guesses = [word_indices[word] for word in args.first_guesses]
 
     print(
         f"Loaded {tester.n_bestwords} solutions and {tester.n_words} valid guesses.",
@@ -124,13 +153,15 @@ def main():
         E_max=e_max,
         print_level=args.print_level,
         save_to=output_name,
-        words=tester.words
+        words=tester.words,
+        first_guesses=first_guesses,
+        evaluate_first_guesses=args.evaluate_first_guesses,
     )
 
     print(f"Dataset: {args.dataset}")
     print(f"Solutions: {tester.n_bestwords}")
     print(f"Total guesses across solutions: {total_guesses}")
-    print(f"Average guesses per solution: {total_guesses / tester.n_bestwords:.4f}")
+    print(f"Average guesses per solution: {total_guesses / tester.n_bestwords:.2f}")
     print(
         "Saved matrix:",
         Path(__file__).resolve().parent / "solvers" / f"{output_name}.sm",

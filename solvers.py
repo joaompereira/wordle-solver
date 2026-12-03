@@ -1,11 +1,16 @@
 """Word scoring, guess-selection strategies, and solution-matrix generation."""
 
+import os
 import sys
+import tempfile
 
 import numpy as np
 import pickle
 from pathlib import Path
-from compiler_options import compiler_decorator, prange, objmode
+from compiler_options import NUMBA_COMPILER, compiler_decorator, prange, objmode
+
+if NUMBA_COMPILER:
+    from numba.extending import overload
 
 def word_checker(test_word, true_word):
     """Return Wordle feedback for a five-letter guess and target."""
@@ -837,6 +842,68 @@ def _finish_expected_guess_state(cache, cache_key, E, E_max, matrix, level):
     return E, matrix
 
 
+def _print_expected_root(total, candidate_count):
+    """Report a root-level improvement with a two-decimal average."""
+    print(f"Best expected guesses: {total / candidate_count:.2f}", flush=True)
+
+
+def _print_expected_opening(word, total, candidate_count, limit):
+    """Report one unpruned opening evaluation."""
+    print(
+            f"Opening {word}: total {total}, "
+            f"expected {total / candidate_count:.2f}",
+            flush=True,
+        )
+    if total >= limit:
+            print(f"Opening {word}: above expected {limit / candidate_count:.2f} "
+                  "of best word so far", 
+                  flush=True)
+
+def _prepare_expected_solution_matrix(solution_matrix):
+    """Trim solved rows without changing the recursive search matrix."""
+    matrix = solution_matrix.copy()
+    max_tries = 0
+    for k in range(matrix.shape[0]):
+        solved = np.nonzero(matrix[k, :] == k)[0]
+        if solved.size == 0:
+            raise ValueError("search did not find a solution below E_max")
+        tries = solved[0] + 1
+        matrix[k, tries:] = -1
+        max_tries = max(max_tries, tries)
+    return matrix[:, :max_tries].copy()
+
+
+def _save_expected_solution_matrix(matrix_path, solution_matrix):
+    """Atomically save a complete solution matrix."""
+    matrix = _prepare_expected_solution_matrix(solution_matrix)
+    path = Path(matrix_path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+            temporary_path = Path(temporary.name)
+            pickle.dump(matrix, temporary)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _save_expected_checkpoint(path_bytes, solution_matrix):
+    """Decode the output path when saving from the Python root search."""
+    if path_bytes.size:
+        _save_expected_solution_matrix(bytes(path_bytes).decode("utf-8"), solution_matrix)
+
+
+if NUMBA_COMPILER:
+    @overload(_save_expected_checkpoint)
+    def _ignore_expected_checkpoint_in_compiled_children(path_bytes, solution_matrix):
+        # Checkpoints run in the Python root; compiled calls only search children.
+        def ignore(path_bytes, solution_matrix):
+            return None
+
+        return ignore
+
+
 def minimize_expected_guesses(
     table,
     max_words=np.zeros(10),
@@ -845,9 +912,40 @@ def minimize_expected_guesses(
     print_level=1,
     save_to=None,
     words=None,
+    first_guesses=None,
+    evaluate_first_guesses=False,
 ):
-    """Minimize expected guesses and optionally save the resulting matrix."""
-    E, solution_matrix = _minimize_expected_guesses_recursive(
+    """Minimize expected guesses, optionally prioritizing opening indices."""
+    if first_guesses is None:
+        first_guesses = np.empty(0, dtype=np.int64)
+    else:
+        first_guesses = np.asarray(first_guesses)
+        if first_guesses.ndim != 1 or (
+            first_guesses.size
+            and not np.issubdtype(first_guesses.dtype, np.integer)
+        ):
+            raise ValueError("first_guesses must be a one-dimensional array of indices")
+        if np.any(first_guesses < 0) or np.any(first_guesses >= table.shape[0]):
+            raise ValueError("first_guesses contains an invalid guess index")
+        if np.unique(first_guesses).size != first_guesses.size:
+            raise ValueError("first_guesses contains duplicate indices")
+        if row_subset.size and not np.all(row_subset[first_guesses]):
+            raise ValueError("first_guesses must be allowed by row_subset")
+        first_guesses = first_guesses.astype(np.int64)
+
+    matrix_path = None
+    if save_to is not None:
+        matrix_path = Path(save_to)
+        if not matrix_path.suffix:
+            matrix_path = matrix_path.with_suffix(".sm")
+        if not matrix_path.is_absolute():
+            matrix_path = Path(__file__).resolve().parent / "solvers" / matrix_path
+
+    search = _minimize_expected_guesses_recursive
+    if matrix_path is not None:
+        # Keep checkpoint I/O in Python while compiling recursive child searches.
+        search = getattr(search, "py_func", search)
+    E, solution_matrix = search(
         table,
         max_words,
         E_max,
@@ -855,25 +953,17 @@ def minimize_expected_guesses(
         print_level=print_level,
         words=words,
         cache=_new_expected_guess_cache(),
+        first_guesses=first_guesses,
+        evaluate_first_guesses=evaluate_first_guesses,
+        checkpoint_path=np.frombuffer(
+            str(matrix_path).encode("utf-8") if matrix_path is not None else b"",
+            dtype=np.uint8,
+        ).copy(),
     )
 
-    max_tries = 0
-    for k in range(solution_matrix.shape[0]):
-        tries = np.nonzero(solution_matrix[k, :] == k)[0][0] + 1
-        solution_matrix[k, tries:] = -1
-        if tries > max_tries:
-            max_tries = tries
-
-    solution_matrix = solution_matrix[:, :max_tries].copy()
-
-    if save_to is not None:
-        matrix_path = Path(save_to)
-        if not matrix_path.suffix:
-            matrix_path = matrix_path.with_suffix(".sm")
-        if not matrix_path.is_absolute():
-            matrix_path = Path(__file__).resolve().parent / "solvers" / matrix_path
-        with matrix_path.open("wb") as f:
-            pickle.dump(solution_matrix, f)
+    solution_matrix = _prepare_expected_solution_matrix(solution_matrix)
+    if matrix_path is not None:
+        _save_expected_solution_matrix(matrix_path, solution_matrix)
 
     return E, solution_matrix
 
@@ -890,6 +980,9 @@ def _minimize_expected_guesses_recursive(
     row_subset_level=np.full(0, True),
     words=None,
     cache=None,
+    first_guesses=np.empty(0, dtype=np.int64),
+    checkpoint_path=np.empty(0, dtype=np.uint8),
+    evaluate_first_guesses=False,
 ):
     """Recursively minimize total guesses, storing rows only for active targets.
 
@@ -938,22 +1031,35 @@ def _minimize_expected_guesses_recursive(
     uncapped = max_words[0] == 0
     candidate_guess_mask = np.zeros(nw, dtype=np.bool_)
     candidate_guess_mask[:nwb] = col_subset
-    group_count = 2 if uncapped else 1
+    has_priority = level == 0 and first_guesses.shape[0] > 0
+    priority_rank = np.full(nw, nw, dtype=np.int64)
+    if has_priority:
+        for rank in range(first_guesses.shape[0]):
+            priority_rank[first_guesses[rank]] = rank
+    group_count = (2 if uncapped else 1) + int(has_priority)
+    remaining_limit = max_words[0]
 
     for group in range(group_count):
-        if uncapped:
-            if group == 0:
-                group_mask = row_subset_ & candidate_guess_mask
-            else:
-                group_mask = row_subset_ & ~candidate_guess_mask
+        if not uncapped and remaining_limit <= 0:
+            break
+        if has_priority and group == 0:
+            group_mask = row_subset_ & (priority_rank < nw)
         else:
-            group_mask = row_subset_.copy()
+            remaining_mask = row_subset_ & (priority_rank == nw)
+            if uncapped:
+                if group == int(has_priority):
+                    group_mask = remaining_mask & candidate_guess_mask
+                else:
+                    group_mask = remaining_mask & ~candidate_guess_mask
+            else:
+                group_mask = remaining_mask
 
         guess_indices = np.nonzero(group_mask)[0]
         if guess_indices.shape[0] == 0:
             continue
+        unpruned = has_priority and group == 0 and evaluate_first_guesses
         buckets = count_feedback_buckets(table, col_subset, group_mask)
-        if group == 0:
+        if group == 0 and not has_priority:
             shortcut_total, shortcut_matrix, shortcut_found = (
                 _solve_candidate_bucket_in_two_guesses(
                     table,
@@ -987,7 +1093,7 @@ def _minimize_expected_guesses_recursive(
                 - int(buckets[guess_row, 242])
             )
 
-        if uncapped:
+        if uncapped and not unpruned:
             viable = lower_bounds < E
             guess_indices = guess_indices[viable]
             buckets = buckets[viable]
@@ -995,28 +1101,33 @@ def _minimize_expected_guesses_recursive(
         if guess_indices.shape[0] == 0:
             continue
 
-        order = _order_guesses_by_scaled_entropy(buckets)
+        if has_priority and group == 0:
+            order = np.argsort(priority_rank[guess_indices])
+        else:
+            order = _order_guesses_by_scaled_entropy(buckets)
         ind_ord = guess_indices[order]
         lower_bounds = lower_bounds[order]
         max_words_ = ind_ord.shape[0]
         if not uncapped:
-            max_words_ = min(max_words_, max_words[0])
+            max_words_ = min(max_words_, remaining_limit)
+            remaining_limit -= max_words_
         progress_stride = max(1, max_words_ // 100)
         best_lower_bound = np.min(lower_bounds[:max_words_])
 
         for i_ in range(max_words_):
-            if E <= best_lower_bound:
-                break
-            if E <= 2 * scb - 2:
-                return _finish_expected_guess_state(
-                    cache, cache_key, E, E_max, solution_matrix, level,
-                )
-            elif (E <= 2 * scb) and i_ > 0:
-                return _finish_expected_guess_state(
-                    cache, cache_key, E, E_max, solution_matrix, level,
-                )
-            if lower_bounds[i_] >= E:
-                continue
+            if not unpruned:
+                if E <= best_lower_bound:
+                    break
+                if E <= 2 * scb - 2:
+                    return _finish_expected_guess_state(
+                        cache, cache_key, E, E_max, solution_matrix, level,
+                    )
+                elif (E <= 2 * scb) and i_ > 0 and not has_priority:
+                    return _finish_expected_guess_state(
+                        cache, cache_key, E, E_max, solution_matrix, level,
+                    )
+                if lower_bounds[i_] >= E:
+                    continue
             i = ind_ord[i_]
             if (
                 level == 0
@@ -1040,6 +1151,9 @@ def _minimize_expected_guesses_recursive(
                         flush=True,
                     )
             E_try = scb
+            # Unpruned openings get an effectively unlimited budget so the
+            # reported total is exact rather than capped at E_max.
+            E_limit = 1_000_000_000 if unpruned else E
             feedback_values = table[i, candidate_indices]
             nzss, bucket_offsets, grouped_positions = _group_feedback_positions(
                 feedback_values
@@ -1069,7 +1183,7 @@ def _minimize_expected_guesses_recursive(
                     child_E, child_matrix = _minimize_expected_guesses_recursive(
                         table,
                         max_words[1:],
-                        E - E_try - at_least,
+                        E_limit - E_try - at_least,
                         row_subset,
                         bucket_subset,
                         level + 1,
@@ -1082,9 +1196,14 @@ def _minimize_expected_guesses_recursive(
                     solution_matrix_c[bucket_positions] = child_matrix
                     E_try += child_E
 
-                if E_try + at_least >= E:
-                    E_try = E
+                if E_try + at_least >= E_limit:
+                    E_try = E_limit
                     break
+
+            if unpruned:
+                opening_word = words[i] if words is not None else str(i)
+                with objmode():
+                    _print_expected_opening(opening_word, E_try, scb, E_limit)
 
             if E_try < E:
                 E = E_try
@@ -1093,7 +1212,12 @@ def _minimize_expected_guesses_recursive(
                         solution_matrix_c[candidate_position, level+1:]
                     )
                     solution_matrix[candidate_position, level] = i
+                if level == 0 and checkpoint_path.size > 0:
+                    _save_expected_checkpoint(checkpoint_path, solution_matrix)
                 if level <= print_level:
+                    if level == 0:
+                        with objmode():
+                            _print_expected_root(E, scb)
                     if words is None:
                         print(level, i_, scb, E, i)
                     else:

@@ -3,15 +3,17 @@
 import io
 import json
 import os
+import pickle
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
 import solvers
+import minimize_expected_guesses as expected_script
 from main import WordleTester, word_loader
 from solvers import (
     BucketSolver,
@@ -269,6 +271,174 @@ class StrategyTests(unittest.TestCase):
 
 
 class OptimizationTests(unittest.TestCase):
+    def test_intermediate_improvements_are_saved_before_search_finishes(self):
+        """A later interruption leaves the last completed opening on disk."""
+        table = np.zeros((13, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        table[11] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+        table[12] = np.arange(11)
+        save = solvers._save_expected_solution_matrix
+        checkpoints = []
+
+        def interrupt_after_first(path, matrix):
+            if checkpoints:
+                raise RuntimeError("interrupt search")
+            save(path, matrix)
+            with open(path, "rb") as saved:
+                checkpoints.append(pickle.load(saved))
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "strategy.sm"
+            with patch.object(
+                solvers, "_save_expected_solution_matrix",
+                side_effect=interrupt_after_first,
+            ), self.assertRaisesRegex(RuntimeError, "interrupt search"):
+                minimize_expected_guesses(
+                    table,
+                    max_words=np.zeros(10, dtype=np.int64),
+                    E_max=100,
+                    first_guesses=[11, 0, 12],
+                    print_level=-1,
+                    save_to=path,
+                )
+
+            with path.open("rb") as saved:
+                matrix = pickle.load(saved)
+            np.testing.assert_array_equal(matrix, checkpoints[0])
+            self.assertTrue(np.all(matrix[:, 0] == 11))
+            for target in range(11):
+                self.assertIn(target, matrix[target])
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_no_improvement_preserves_existing_matrix(self):
+        """A bound with no solution cannot overwrite a prior checkpoint."""
+        words = np.array(["apple", "angle", "allee"])
+        table = word_table(words, len(words))
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "strategy.sm"
+            path.write_bytes(b"existing")
+            with self.assertRaisesRegex(ValueError, "below E_max"):
+                minimize_expected_guesses(
+                    table, E_max=1, print_level=-1, save_to=path,
+                )
+            self.assertEqual(path.read_bytes(), b"existing")
+
+    def test_completed_search_saves_improvements_and_final_matrix(self):
+        """Checkpoints are complete matrices and progress output still works."""
+        table = np.zeros((13, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        table[11] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+        table[12] = np.arange(11)
+        words = np.array([f"word{i}" for i in range(13)])
+        save = solvers._save_expected_solution_matrix
+        checkpoints = []
+
+        def record(path, matrix):
+            save(path, matrix)
+            with open(path, "rb") as saved:
+                checkpoints.append(pickle.load(saved))
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "strategy.sm"
+            with patch.object(
+                solvers, "_save_expected_solution_matrix", side_effect=record,
+            ), redirect_stdout(io.StringIO()) as output:
+                total, matrix = minimize_expected_guesses(
+                    table,
+                    max_words=np.zeros(10, dtype=np.int64),
+                    E_max=100,
+                    first_guesses=[11, 0, 12],
+                    print_level=0,
+                    save_to=path,
+                    words=words,
+                )
+
+            self.assertGreaterEqual(len(checkpoints), 3)
+            costs = [
+                sum(np.flatnonzero(row == i)[0] + 1
+                    for i, row in enumerate(checkpoint))
+                for checkpoint in checkpoints
+            ]
+            self.assertTrue(all(a > b for a, b in zip(costs[:-2], costs[1:-1])))
+            self.assertEqual(costs[-1], total)
+            self.assertEqual(total, 22)
+            np.testing.assert_array_equal(checkpoints[-1], matrix)
+            self.assertIn("Best expected guesses: 2.00", output.getvalue())
+
+    def test_failed_atomic_save_preserves_previous_matrix(self):
+        """A failed replacement leaves the old file and removes its temporary."""
+        matrix = np.array([[0, -1], [0, 1]])
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "strategy.sm"
+            path.write_bytes(b"existing")
+            with patch.object(solvers.os, "replace", side_effect=OSError("failure")):
+                with self.assertRaisesRegex(OSError, "failure"):
+                    solvers._save_expected_solution_matrix(path, matrix)
+            self.assertEqual(path.read_bytes(), b"existing")
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_priority_openings_precede_other_guesses_and_count_toward_cap(self):
+        """Prioritize supplied guesses in order, then search other openings."""
+        table = np.zeros((13, 11), dtype=np.uint8)
+        np.fill_diagonal(table, 242)
+        table[0] = [242, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+        table[11] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2]
+        table[12] = np.arange(11)
+        words = np.array([f"word{i}" for i in range(13)])
+
+        for root_cap, expected_total in ((2, 26), (0, 22)):
+            with self.subTest(root_cap=root_cap):
+                limits = np.zeros(10, dtype=np.int64)
+                limits[0] = root_cap
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    total, _ = minimize_expected_guesses(
+                        table,
+                        max_words=limits,
+                        E_max=100,
+                        first_guesses=[11, 0],
+                        words=words,
+                        print_level=0,
+                    )
+
+                self.assertEqual(total, expected_total)
+                lines = [line for line in output.getvalue().splitlines()
+                         if "opening guess" in line]
+                self.assertIn("word11", lines[0])
+                self.assertIn("word0", lines[1])
+                if root_cap == 0:
+                    self.assertTrue(any("word12" in line for line in lines[2:]))
+                self.assertRegex(output.getvalue(), r"Best expected guesses: \d+\.\d{2}")
+
+    def test_expected_script_validates_and_passes_priority_words(self):
+        """Resolve valid CLI words and reject unknown words before table building."""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "sample.txt"
+            path.write_text("apple\nangle\n-----\nslate\n", encoding="utf8")
+            base_args = ["minimize_expected_guesses.py", "--dataset", str(path),
+                         "--e-max", "100", "--first-guesses"]
+            with patch("sys.argv", base_args + ["slate", "apple"]), \
+                 patch.object(expected_script.solvers, "word_table",
+                              return_value=np.zeros((3, 2), dtype=np.uint8)), \
+                 patch.object(expected_script.solvers, "minimize_expected_guesses",
+                              return_value=(5, None)) as search, \
+                 redirect_stdout(io.StringIO()) as output:
+                expected_script.main()
+
+            self.assertEqual(search.call_args.kwargs["first_guesses"], [2, 0])
+            self.assertIn("Average guesses per solution: 2.50", output.getvalue())
+
+            for invalid in (["missing"], ["apple", "apple"]):
+                with self.subTest(invalid=invalid), \
+                     patch("sys.argv", base_args + invalid), \
+                     patch.object(expected_script.solvers, "word_table") as build, \
+                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                     self.assertRaises(SystemExit):
+                    expected_script.main()
+                build.assert_not_called()
+
     def test_renamed_optimization_helpers_return_expected_shapes(self):
         """Exercise the clearer public names and recursive helper references."""
         words = np.array(["apple", "allee", "angle"])
@@ -407,6 +577,30 @@ class OptimizationTests(unittest.TestCase):
             totals.append(total)
 
         self.assertEqual(totals, [26, 25, 25])
+
+    def test_evaluate_first_guesses_reports_each_opening_without_pruning(self):
+        """Priority openings are all reported, even when worse than the best."""
+        words = np.array([
+            "aaaaa", "abbbb", "dacde", "facff", "ggadh", "ijake",
+            "mnoap", "qbraz", "uvbxa", "uvxba", "acbcd",
+        ])
+        table = word_table(words, len(words))
+        allowed_guesses = np.zeros(11, dtype=bool)
+        allowed_guesses[:2] = True
+        output = io.StringIO()
+        with redirect_stdout(output):
+            total, _ = minimize_expected_guesses(
+                table,
+                row_subset=allowed_guesses,
+                E_max=26,
+                print_level=-1,
+                words=words,
+                first_guesses=[1, 0],
+                evaluate_first_guesses=True,
+            )
+        self.assertEqual(total, 25)
+        self.assertIn("Opening abbbb: total 25, expected 2.27", output.getvalue())
+        self.assertIn("Opening aaaaa: total 26, expected 2.36", output.getvalue())
 
     def test_lower_bound_accounts_for_non_candidate_guesses(self):
         """A non-answer can beat a candidate with multiple pair buckets."""

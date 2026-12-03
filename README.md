@@ -124,6 +124,11 @@ possible answers solved within the requested number of guesses and save
 `solvers/wordle-max-2-tries.sm` and `solvers/wordle-max-3-tries.sm`.
 Probabilities assume all listed solutions are equally likely.
 
+The minimum-expected search updates its matrix file whenever it finds a better
+opening, including when progress output is disabled. Thus a completed
+improvement is preserved if a long search is interrupted. Each update replaces
+the previous file atomically.
+
 The searches are uncapped by default and may take a long time. To limit the
 number of guesses considered at each depth, add `--max-words` followed by the
 limits, for example `--max-words 100 30 15 6 2 1 1 1 1`. A capped search can
@@ -134,6 +139,29 @@ The minimum-expected-guesses script first builds a fixed entropy-based
 strategy, totals its guesses over all solutions, and uses that total plus one
 as the initial search bound. This is only a starting bound; the exact search
 still tries to find a lower total. You can override it with `--e-max`.
+
+To try specific valid opening words first, in the order supplied:
+
+```powershell
+uv run python minimize_expected_guesses.py --dataset wordle --first-guesses crane slate --max-words 100 --print-level 0
+```
+
+The script rejects words absent from the dataset. These openings count toward
+the root `--max-words` limit; remaining openings are considered afterward.
+Normal lower-bound pruning still applies, so a requested opening may be
+skipped if it cannot improve the current best result. The final average and
+root-level improvements are displayed to two decimal places.
+
+Add `--evaluate-first-guesses` to evaluate every `--first-guesses` word at the
+root without pruning against the best result so far, printing each word's total
+and expected guesses (for example `Opening crane: total 7500, expected 3.25`).
+Deeper levels still prune, but each listed opening gets an unlimited budget, so
+its printed total is always exact, even when it exceeds `--e-max`. Only openings
+below the current best are saved as the result:
+
+```powershell
+uv run python minimize_expected_guesses.py --first-guesses crane slate adieu --evaluate-first-guesses --e-max 20000
+```
 
 By default the scripts print the final summary but suppress search progress.
 They always announce dataset loading, feedback-table generation, and search
